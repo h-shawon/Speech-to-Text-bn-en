@@ -175,8 +175,7 @@ def convert_translation() -> None:
 
 
 def check_translation() -> None:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from try_speech import Translator  # sets offline mode: no network from here on
+    from speech_translator.translator import Translator  # sets offline mode: no network from here on
 
     started = time.perf_counter()
     translator = Translator()

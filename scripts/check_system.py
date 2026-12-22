@@ -96,7 +96,7 @@ def check_gpu() -> None:
             print(f"GPU compute types: {sorted(ctranslate2.get_supported_compute_types('cuda'))}")
     except Exception as exc:  # noqa: BLE001 - report, don't crash
         print(f"Could not ask the speech engine about the card: {exc}")
-    from try_speech import gpu_problem
+    from speech_translator.transcriber import gpu_problem
 
     problem = gpu_problem()
     if problem:

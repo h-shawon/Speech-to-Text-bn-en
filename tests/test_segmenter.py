@@ -50,6 +50,14 @@ def test_a_short_pause_does_not_split():
     assert len(run(sound(1), silence(0.4), sound(1), silence(1))[0]) == 1
 
 
+def test_short_pauses_inside_a_segment_are_reported():
+    (segment,), _, _ = run(silence(1), sound(1), silence(0.4), sound(1), silence(0.05), sound(1), silence(1))
+    assert len(segment.pauses) == 1  # not the tiny one, nor the silence before and after
+    start, end = segment.pauses[0]
+    assert segment.start + start == pytest.approx(2.0, abs=2 * STEP)
+    assert end - start == pytest.approx(0.4, abs=2 * STEP)
+
+
 def test_segments_never_overlap():
     first, second = run(sound(1), silence(0.65), sound(1), silence(1))[0]
     assert second.start >= first.end

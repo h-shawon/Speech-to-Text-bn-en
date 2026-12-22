@@ -41,10 +41,24 @@ class Segment:
     end: float
     at_pause: bool = True  # False if it was cut at the length limit while the person was still speaking
     spoken_at: dt.datetime | None = None  # clock time of the start
+    pauses: tuple[tuple[float, float], ...] = ()  # short silences inside it, in seconds from its start
 
     @property
     def seconds(self) -> float:
         return len(self.audio) / SAMPLE_RATE
+
+
+def find_pauses(scores: list[float]) -> tuple[tuple[float, float], ...]:
+    """Silences of at least SHORT_PAUSE with speech on both sides, from the detector's scores."""
+    pauses, spoken, start = [], False, None
+    for i, score in enumerate(scores):
+        if score >= SPEECH_ON:
+            if start is not None and i - start >= _windows(SHORT_PAUSE):
+                pauses.append((start * WINDOW / SAMPLE_RATE, i * WINDOW / SAMPLE_RATE))
+            spoken, start = True, None
+        elif score < SPEECH_OFF and spoken and start is None:
+            start = i
+    return tuple(pauses)
 
 
 class SpeechDetector:
@@ -158,7 +172,8 @@ class Segmenter:
     def _make(self, windows: list[np.ndarray], at_pause: bool) -> Segment:
         start = self._first * WINDOW / SAMPLE_RATE
         audio = np.concatenate(windows)
-        return Segment(self.label, audio, start, start + len(audio) / SAMPLE_RATE, at_pause)
+        return Segment(self.label, audio, start, start + len(audio) / SAMPLE_RATE, at_pause,
+                       pauses=find_pauses(self._scores[: len(windows)]))
 
     def _finish(self, speech_end: int) -> Segment | None:
         """End the segment. speech_end is the first window after the speech."""

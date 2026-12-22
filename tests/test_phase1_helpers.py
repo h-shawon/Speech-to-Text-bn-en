@@ -1,10 +1,11 @@
-"""Unit tests for the pure helpers in scripts/try_speech.py (no models or audio needed)."""
+"""Helpers from Phase 1: text handling, checksums and choosing the graphics card (no models or audio needed)."""
 
 import pytest
 
-import try_speech
 from prepare_models import file_digest
-from try_speech import bengali_full_stop, choose_language, split_sentences
+from speech_translator import transcriber
+from speech_translator.models import ModelProblem
+from speech_translator.sentences import bengali_full_stop, split_sentences
 
 
 def test_split_bengali_danda_with_and_without_space():
@@ -22,15 +23,6 @@ def test_split_english_keeps_decimals():
 def test_split_empty_and_unpunctuated():
     assert split_sentences("   ") == []
     assert split_sentences("no punctuation here") == ["no punctuation here"]
-
-
-def test_choose_language_ignores_other_languages():
-    lang, bn, en = choose_language([("hi", 0.6), ("bn", 0.25), ("en", 0.1)])
-    assert (lang, bn, en) == ("bn", 0.25, 0.1)
-
-
-def test_choose_language_english_and_missing_scores():
-    assert choose_language([("en", 0.9)])[0] == "en"
 
 
 def test_file_digest_matches_known_hashes(tmp_path):
@@ -63,7 +55,7 @@ def test_bengali_full_stop(before, after):
 class FakeSpeech:
     fail = False
 
-    def __init__(self, device, compute_type, threads, langs):
+    def __init__(self, device, compute_type, threads, languages):
         self.device, self.compute_type = device, compute_type
 
     def warm_up(self):
@@ -72,17 +64,18 @@ class FakeSpeech:
 
 
 def test_auto_uses_the_card_when_it_works(monkeypatch):
-    monkeypatch.setattr(try_speech, "Speech", FakeSpeech)
-    monkeypatch.setattr(try_speech, "gpu_problem", lambda: None)
-    assert try_speech.load_speech("auto", None, 0, {"bn"}).device == "cuda"
+    monkeypatch.setattr(transcriber, "Transcriber", FakeSpeech)
+    monkeypatch.setattr(transcriber, "gpu_problem", lambda: None)
+    assert transcriber.load_transcriber("auto").device == "cuda"
 
 
 @pytest.mark.parametrize(("problem", "fail"), [("no card", False), (None, True)])
 def test_auto_falls_back_to_the_processor(monkeypatch, problem, fail):
-    monkeypatch.setattr(try_speech, "Speech", FakeSpeech)
+    monkeypatch.setattr(transcriber, "Transcriber", FakeSpeech)
     monkeypatch.setattr(FakeSpeech, "fail", fail)
-    monkeypatch.setattr(try_speech, "gpu_problem", lambda: problem)
-    speech = try_speech.load_speech("auto", "int8_float16", 0, {"bn"})
+    monkeypatch.setattr(transcriber, "gpu_problem", lambda: problem)
+    speech = transcriber.load_transcriber("auto", "int8_float16")
     assert (speech.device, speech.compute_type) == ("cpu", "int8")
-    with pytest.raises(SystemExit):
-        try_speech.load_speech("cuda", None, 0, {"bn"})
+    assert "Graphics card not used" in speech.note
+    with pytest.raises(ModelProblem):
+        transcriber.load_transcriber("cuda")
