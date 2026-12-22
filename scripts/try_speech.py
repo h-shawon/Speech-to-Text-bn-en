@@ -20,7 +20,9 @@ os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
 import argparse
+import ctypes
 import datetime as dt
+import importlib.util
 import json
 import re
 import shutil
@@ -43,6 +45,7 @@ TRANSLATION_MODELS = {
 }
 SAMPLE_RATE = 16000
 MAX_CLIP_SECONDS = 30
+GPU_COMPUTE_TYPE = "int8_float32"  # fastest correct format measured on the GTX 1660 Ti; float16 is slow there
 BENGALI_MAX_LENGTH = 880  # from the Bengali model's page: avoids cutting long transcripts
 
 # ---------------------------------------------------------------- audio
@@ -140,10 +143,72 @@ def choose_language(probs: list[tuple[str, float]]) -> tuple[str, float, float]:
     return ("bn" if bn >= en else "en"), bn, en
 
 
+def load_gpu_libraries() -> None:
+    """Load the CUDA maths library from this project's own packages, so nothing is installed system-wide.
+
+    The speech engine looks for libcublas.so.12 by name when it first uses the card, and finds the
+    copy already loaded here. cuDNN is not needed: CTranslate2's Linux builds have it turned off.
+    """
+    spec = importlib.util.find_spec("nvidia")
+    folders = [Path(p) / "cublas" / "lib" for p in (spec.submodule_search_locations or [])] if spec else []
+    for folder in folders:
+        if (folder / "libcublas.so.12").exists():
+            for name in ("libcublasLt.so.12", "libcublas.so.12"):
+                ctypes.CDLL(str(folder / name), mode=ctypes.RTLD_GLOBAL)
+            return
+    ctypes.CDLL("libcublas.so.12", mode=ctypes.RTLD_GLOBAL)  # a system copy, if there is one
+
+
+def gpu_problem() -> str | None:
+    """Why the graphics card cannot be used, in plain words, or None if it can."""
+    import ctranslate2
+
+    try:
+        if ctranslate2.get_cuda_device_count() < 1:
+            return "no NVIDIA graphics card is available"
+        load_gpu_libraries()
+    except (OSError, RuntimeError) as exc:
+        return f"its libraries could not be loaded ({exc})"
+    return None
+
+
+def gpu_memory_mb() -> int | None:
+    """Graphics memory used by this process, in MB."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in out.splitlines():
+        pid, _, used = line.partition(",")
+        if pid.strip() == str(os.getpid()) and used.strip().isdigit():
+            return int(used)
+    return None
+
+
+def load_speech(device: str, compute_type: str | None, threads: int, langs: set[str]) -> Speech:
+    """Load the speech models. "auto" uses the graphics card and falls back to the processor."""
+    if device != "cpu":
+        problem = gpu_problem()
+        if problem is None:
+            try:
+                speech = Speech("cuda", compute_type or GPU_COMPUTE_TYPE, threads, langs)
+                speech.warm_up()  # memory and library problems only show up on first use
+                return speech
+            except RuntimeError as exc:
+                problem = str(exc)
+        if device == "cuda":
+            raise SystemExit(f"Cannot use the graphics card: {problem}")
+        print(f"  Graphics card not used: {problem}. Using the processor instead.")
+        compute_type = None
+    return Speech("cpu", compute_type or "int8", threads, langs)
+
+
 class Speech:
     def __init__(self, device: str, compute_type: str, threads: int, langs: set[str]) -> None:
         from faster_whisper import WhisperModel
 
+        self.device, self.compute_type = device, compute_type
         self.models = {}
         for lang, path in (("bn", BENGALI_MODEL), ("en", ENGLISH_MODEL)):
             if lang not in langs:
@@ -155,6 +220,10 @@ class Speech:
             if lang == "bn":
                 model.max_length = BENGALI_MAX_LENGTH
             self.models[lang] = model
+
+    def warm_up(self) -> None:
+        for lang in self.models:
+            self.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), lang, None)
 
     def transcribe(self, audio: np.ndarray, lang: str, beam_size: int | None) -> SpeechResult:
         detect_seconds, bn_score, en_score = 0.0, None, None
@@ -177,11 +246,23 @@ class Speech:
 # ---------------------------------------------------------------- translation
 
 _SENTENCE_END = re.compile(r"(?<=[।॥?!])\s*|(?<=\.)\s+")
+_TITLE = re.compile(r"(?:^|[\s(])(?:Mr|Mrs|Ms|Dr|Prof|Md|ড|ডা|মো|মোঃ)\.$")
 
 
 def split_sentences(text: str) -> list[str]:
     """Split at । ॥ ? ! (with or without a following space) and at '.' followed by a space."""
-    return [s.strip() for s in _SENTENCE_END.split(text) if s and s.strip()]
+    out: list[str] = []
+    for piece in (s.strip() for s in _SENTENCE_END.split(text) if s and s.strip()):
+        if out and _TITLE.search(out[-1]):
+            out[-1] += " " + piece  # "Dr. Rahman" is one sentence, not two
+        else:
+            out.append(piece)
+    return out
+
+
+def bengali_full_stop(sentence: str) -> str:
+    """End a Bengali sentence with '।' instead of '.', leaving '...' and dots inside it alone."""
+    return re.sub(r"(?<![.\s])\s*\.([\"'”’)]*)$", r"।\1", sentence.rstrip())
 
 
 class Translator:
@@ -217,7 +298,8 @@ class Translator:
         out = []
         for r in results:
             pieces = [t for t in r.hypotheses[0] if t not in self.SPECIAL]
-            out.append(sp.decode_pieces(pieces).strip())
+            sentence = sp.decode_pieces(pieces).strip()
+            out.append(bengali_full_stop(sentence) if source == "en" else sentence)
         return " ".join(out)
 
 
@@ -250,7 +332,7 @@ def report(audio: np.ndarray, speech: Speech, translator: Translator | None, arg
     print(f"  Text [{r.language}]: {r.text or '(nothing heard)'}")
     print(f"  Transcribed in {r.seconds:.2f} s  ({r.seconds / seconds:.2f} s per second of audio)")
     row = {"time": dt.datetime.now().isoformat(timespec="seconds"), "requested_lang": args.lang,
-           "lang": r.language, "audio_seconds": round(seconds, 2), "text": r.text,
+           "lang": r.language, "device": speech.device, "audio_seconds": round(seconds, 2), "text": r.text,
            "transcribe_seconds": round(r.seconds, 2), "detect_seconds": round(r.detect_seconds, 2)}
     if translator and r.text:
         started = time.perf_counter()
@@ -261,6 +343,8 @@ def report(audio: np.ndarray, speech: Speech, translator: Translator | None, arg
         row.update(translation=translation, translate_seconds=round(took, 2))
     now, top = memory_mb()
     print(f"  Memory: {now} MB now, {top} MB at most")
+    if speech.device == "cuda" and (used := gpu_memory_mb()) is not None:
+        print(f"  Graphics memory: {used} MB")
     return row
 
 
@@ -271,8 +355,9 @@ def main() -> None:
     p.add_argument("--file", type=Path, nargs="+", help="transcribe these audio files instead of recording")
     p.add_argument("--mic", help="part of the microphone's name (default: the system default)")
     p.add_argument("--list-mics", action="store_true", help="list microphones and exit")
-    p.add_argument("--device", choices=["cpu", "cuda"], default="cpu", help="run speech on the processor or the NVIDIA card")
-    p.add_argument("--compute-type", help="default: int8 on cpu, int8_float16 on cuda")
+    p.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto",
+                   help="run speech on the NVIDIA card (cuda), the processor (cpu), or the card if it works (auto, default)")
+    p.add_argument("--compute-type", help=f"default: int8 on cpu, {GPU_COMPUTE_TYPE} on cuda")
     p.add_argument("--threads", type=int, default=0, help="processor threads for speech (0 = automatic)")
     p.add_argument("--beam", type=int, help="beam size (default: 1 for Bengali, 5 for English)")
     p.add_argument("--no-translate", action="store_true", help="skip translation")
@@ -286,12 +371,12 @@ def main() -> None:
             print(m.name)
         return
 
-    compute_type = args.compute_type or ("int8" if args.device == "cpu" else "int8_float16")
     langs = {"bn", "en"} if args.lang == "detect" else {args.lang}
-    print(f"Loading speech model(s) {sorted(langs)} on {args.device} ({compute_type})...")
+    print(f"Loading speech model(s) {sorted(langs)} ...")
     started = time.perf_counter()
-    speech = Speech(args.device, compute_type, args.threads, langs)
-    print(f"  loaded in {time.perf_counter() - started:.1f} s")
+    speech = load_speech(args.device, args.compute_type, args.threads, langs)
+    print(f"  loaded in {time.perf_counter() - started:.1f} s on "
+          f"{'the graphics card' if speech.device == 'cuda' else 'the processor'} ({speech.compute_type})")
 
     translator = None
     if not args.no_translate:

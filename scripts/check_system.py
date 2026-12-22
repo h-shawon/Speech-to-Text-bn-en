@@ -7,7 +7,6 @@ Makes no network connections and records no audio.
 
 from __future__ import annotations
 
-import ctypes
 import os
 import platform
 import shutil
@@ -78,16 +77,6 @@ def check_memory() -> None:
         print("Warning: under 4 GB available. Close other programs before testing.")
 
 
-def can_load(names: list[str]) -> str | None:
-    for name in names:
-        try:
-            ctypes.CDLL(name)
-            return name
-        except OSError:
-            continue
-    return None
-
-
 def check_gpu() -> None:
     heading("Graphics card")
     smi = run(["nvidia-smi", "--query-gpu=name,memory.total,memory.used,driver_version,compute_cap",
@@ -107,13 +96,14 @@ def check_gpu() -> None:
             print(f"GPU compute types: {sorted(ctranslate2.get_supported_compute_types('cuda'))}")
     except Exception as exc:  # noqa: BLE001 - report, don't crash
         print(f"Could not ask the speech engine about the card: {exc}")
-    cublas = can_load(["libcublas.so.12"])
-    cudnn = can_load(["libcudnn.so.9", "libcudnn_ops.so.9"])
-    print(f"CUDA 12 cuBLAS library: {'found' if cublas else 'missing'}")
-    print(f"cuDNN 9 library:        {'found' if cudnn else 'missing'}")
-    if not (cublas and cudnn):
-        print("The card cannot be used for speech until these libraries are installed.")
-        print("They come as Python packages (nvidia-cublas-cu12, nvidia-cudnn-cu12), roughly 1.5 GB to download.")
+    from try_speech import gpu_problem
+
+    problem = gpu_problem()
+    if problem:
+        print(f"Speech will run on the processor: {problem}.")
+        print("The card needs the nvidia-cublas-cu12 package, which `uv sync` installs (about 0.7 GB).")
+    else:
+        print("The card's libraries load, so speech can run on it.")
 
 
 def check_sound() -> None:
@@ -161,7 +151,7 @@ def check_disk() -> None:
     heading("Disk space")
     usage = shutil.disk_usage(PROJECT)
     print(f"Free where the project lives: {gb(usage.free)} of {gb(usage.total)}")
-    print("Needed: about 3.5 GB for the finished app, about 8 GB free during setup.")
+    print("Needed: about 4.5 GB for the finished app, about 8 GB free during setup.")
     if usage.free < 8 * 1024**3:
         print("Warning: under 8 GB free.")
     print(f"models/ uses:     {gb(folder_size(MODELS))}")
