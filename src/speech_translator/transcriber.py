@@ -18,6 +18,11 @@ BENGALI_MAX_LENGTH = 880  # from the Bengali model's page: avoids cutting long t
 BEAM = {"bn": 1, "en": 5}  # Bengali: the model author's settings
 CLOSE = 0.3  # if the less likely language has at least this share, the scores are too close to trust
 
+# Speech that stops dead, as when Stop is pressed, can make the models repeat a word again and again.
+END_SILENCE = 0.5  # seconds of silence added after each piece, which prevents nearly all of that
+MOST_TOKENS = (40, 20)  # at most this many, plus this many for each second. Speech was measured at 4 to 12 a second
+RUNAWAY_TOKENS = (20, 15)  # above this, the text is checked for repeats
+
 log = logging.getLogger(__name__)
 
 
@@ -48,6 +53,20 @@ def join_words(timed: list[tuple[str, float, float]]) -> list[Word]:
         else:
             words.append(Word(text.strip(), start, end))
     return words
+
+
+def cut_repeats(text: str) -> str:
+    """Cut the text after the first of three or more repeats of a word or phrase. What follows them is invented.
+
+    Only for text that is far too long for its speech: people do say "না না না".
+    """
+    words = text.split()
+    for start in range(len(words)):
+        for size in range(1, (len(words) - start) // 3 + 1):
+            phrase = words[start : start + size]
+            if words[start + size : start + 3 * size] == phrase * 2:
+                return " ".join(words[: start + size])
+    return text
 
 
 def choose_language(bn: float, en: float, previous: str | None = None) -> str:
@@ -154,13 +173,19 @@ class Transcriber:
 
     def transcribe(self, audio: np.ndarray, language: str, beam_size: int | None = None) -> Transcript:
         """`language` must be "bn" or "en"; Whisper has no "auto"."""
-        segments, _ = self.models[language].transcribe(
-            audio, language=language, task="transcribe", beam_size=beam_size or BEAM[language], temperature=0.0,
+        model, seconds = self.models[language], len(audio) / 16000
+        most = MOST_TOKENS[0] + int(MOST_TOKENS[1] * min(seconds, 30))  # it works on 30 seconds at a time
+        segments, _ = model.transcribe(
+            np.concatenate([audio, np.zeros(int(END_SILENCE * 16000), dtype=np.float32)]), language=language, task="transcribe", beam_size=beam_size or BEAM[language], temperature=0.0,
             without_timestamps=True, condition_on_previous_text=False, vad_filter=False,
+            max_new_tokens=min(most, model.max_length - 10),  # leaves room for the prompt
         )
         parts = list(segments)  # transcribe() is lazy: this does the work
         text = " ".join(" ".join(p.text for p in parts).split())
         tokens = tuple(t for p in parts for t in p.tokens)
+        if len(tokens) > RUNAWAY_TOKENS[0] + RUNAWAY_TOKENS[1] * seconds:
+            log.warning("too much text for %.1f seconds of speech; repeats are removed", seconds)
+            text = cut_repeats(text)
         # The average for each token, counting the end mark of each part.
         total = sum(p.avg_logprob * (len(p.tokens) + 1) for p in parts)
         return Transcript(language, text, tokens, total / (len(tokens) + len(parts)) if parts else 0.0)

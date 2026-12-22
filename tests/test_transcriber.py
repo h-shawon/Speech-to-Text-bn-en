@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from speech_translator.transcriber import Transcriber, Transcript, Word, choose_language, choose_short_language, join_words
+from speech_translator.transcriber import Transcriber, Transcript, Word, choose_language, choose_short_language, cut_repeats, join_words
 
 
 @pytest.mark.parametrize(("bn", "en", "previous", "expected"), [
@@ -37,11 +37,13 @@ def test_short_pieces_go_to_the_model_that_is_surer(bn, en, bengali, english, pr
 
 
 class FakeWhisper:
+    max_length = 448
+
     def __init__(self, texts=(" আমি  ভালো ", "আছি ")):
         self.texts, self.options = texts, None
 
     def transcribe(self, audio, **options):
-        self.options = options
+        self.options, self.audio = options, audio
         return (SimpleNamespace(text=t, tokens=[i], avg_logprob=-0.5) for i, t in enumerate(self.texts)), None
 
     def detect_language(self, audio):
@@ -67,6 +69,34 @@ def test_transcribe_uses_the_agreed_settings():
     assert result == Transcript("bn", "আমি ভালো আছি", (0, 1), -0.5)
     assert model.options["language"] == "bn" and model.options["condition_on_previous_text"] is False
     assert "word_timestamps" not in model.options  # it makes the Bengali model invent text
+
+
+def test_silence_is_added_and_the_length_of_the_text_is_limited():
+    model = FakeWhisper()
+    fake(bn=model).transcribe(np.ones(32000, dtype=np.float32), "bn")
+    assert len(model.audio) == 40000 and model.audio[:32000].all() and not model.audio[32000:].any()
+    assert model.options["max_new_tokens"] == 80
+    fake(bn=model).transcribe(np.zeros(16000 * 60, dtype=np.float32), "bn")
+    assert model.options["max_new_tokens"] == 438  # never more than the model allows
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("জনসংখ্যার পরিবারের কাছে কাছে কাছে কাছে", "জনসংখ্যার পরিবারের কাছে"),
+    ("এই প্রাণীর দামের দামের দামের দামেরের লালা", "এই প্রাণীর দামের"),
+    ("we go to the shop to the shop to the shop to", "we go to the shop"),
+    ("সাথে সাথে চলে গেল", "সাথে সাথে চলে গেল"),
+    ("one two three", "one two three"),
+    ("", ""),
+])
+def test_repeats_are_cut_after_the_first(text, expected):
+    assert cut_repeats(text) == expected
+
+
+def test_only_text_too_long_for_its_speech_is_checked_for_repeats():
+    model = FakeWhisper(["না না না না"])
+    assert fake(bn=model).transcribe(AUDIO, "bn").text == "না না না না"
+    model.transcribe = lambda *a, **o: ([SimpleNamespace(text="না না না না", tokens=[1] * 50, avg_logprob=-0.5)], None)
+    assert fake(bn=model).transcribe(AUDIO, "bn").text == "না"
 
 
 def test_word_times_that_fail_give_none():
