@@ -1,0 +1,18 @@
+# Environments
+.venv/
+__pycache__/
+*.pyc
+
+# Models and temporary conversion files (large; downloaded by scripts/prepare_models.py)
+models/
+build-tmp/
+
+# Personal audio and text: never commit
+recordings/
+transcripts/
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.m4a
+*.jsonl
