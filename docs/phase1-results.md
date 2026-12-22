@@ -1,11 +1,11 @@
 # Phase 1 results
 
-Tested on 22 December 2026 with the user's own voice: five Bengali and five English clips, recorded with
-`scripts/try_speech.py`. Speech ran on the GTX 1660 Ti (`int8_float32`), translation on the processor.
+Tested on 22 December 2026 with the user's own voice: 18 clips recorded with `scripts/try_speech.py`. The
+first ten are five Bengali and five English; clips 11 to 18 are the follow-up tests. Speech ran on the GTX 1660 Ti (`int8_float32`), translation on the processor.
 The full text stays in `transcripts/phase1.jsonl`, which is not in git.
 
-**Recommendation: continue to Phase 2,** once the user confirms that the Bengali text matches what they
-said. Bengali sentence breaks must be solved in Phase 3, because translations lose content without them.
+**Decision: continue to Phase 2.** The user confirmed that the Bengali text is correct, casual English is
+good and language detection works. Bengali sentence breaks must be solved in Phase 3, because translations lose content without them.
 
 ## Speed
 
@@ -22,15 +22,22 @@ said. Bengali sentence breaks must be solved in Phase 3, because translations lo
 | 9 | English | 30.0 s | 0.45 s | 0.76 s | 0.2 s |
 | 10 | English | 30.0 s | 0.38 s | 0.59 s | 0.1 s |
 
-The target is under 5 seconds for a 10-second clip. The slowest clip took 2.2 seconds, translation included.
+Clips 11 to 18 were just as fast: 1.2 seconds or less to transcribe, plus under 0.2 seconds to detect the
+language.
+
+The target is under 5 seconds for a 10-second clip. The slowest of all 18 clips, 16.7 seconds long,
+took 3.1 seconds including detection and translation.
 
 ## Speech text
 
-The user has not yet said what was actually spoken, so there is no error rate. These notes come only
-from reading the text.
+The user judged the Bengali clips "all correct" and casual English "good". There is no word-by-word error
+rate, because the exact words spoken were not written down. The notes below come from reading the text.
 
-- **Bengali:** all five clips read as natural, connected sentences. One doubtful phrase: "টেস্টিং ফেস"
-  in clip 1. The model writes **no punctuation at all**.
+- **Bengali:** clips 1 to 5 read as natural, connected sentences. The model writes **no punctuation at
+  all**.
+- **English words inside Bengali speech** look less reliable in the follow-up clips: "নেটফোন" where
+  "হেডফোন" fits (clip 14), "লংগুয়ে যে" for "language" (clip 12) and "ল্যান্ডস্টা" (clip 18). The end of clip 14
+  is also unclear. Mixed Bengali and English is outside version 1.
 - **English:** clear, with punctuation. Likely mistakes: "owns law" for "Ohm's law" (clip 10) and
   "numeric reward" (clip 7). "inductors" (clip 10) may be "conductors".
 - Clip 9 stops in mid-sentence at the 30-second recording limit. Clips 7 and 10 also reached the limit.
@@ -54,22 +61,29 @@ added by hand:
 
 Changing the length setting instead (`length_penalty` 1.5) helped clip 3 but not clips 2 and 5.
 
+Mistakes in the Bengali text carry into the English. In clip 12, "which language" became "not too tall".
+
 **English to Bengali is mostly understandable but weak on technical words:**
 
 - Clip 9: "undergraduate" became "স্নাতকোত্তর" (postgraduate), which reverses the meaning.
 - Clip 8: "concavity" became "গর্ত" (a hole).
 - Clip 10: the translation is confused, partly because of "owns law".
 
-These clips were mostly course descriptions. Casual English was not tested.
+Those clips were course descriptions. The casual clips (11, 15, 16 and 17) translated well.
+
+## Language detection
+
+All five clips recorded with `--lang detect` (11, 12, 16, 17 and 18) gave the right language: three English
+and two Bengali.
 
 ## Decision table
 
 | Planned result | Verdict |
 | --- | --- |
-| Text is useful, and a 10-second clip takes under 5 seconds | **Met for speed. Text looks useful; user to confirm** |
+| Text is useful, and a 10-second clip takes under 5 seconds | **Met. Continue** |
 | Text is useful but slow | Does not apply |
-| Bengali text is poor | No sign of it; user to confirm |
-| Translation is poor | Partly. Bengali to English is fixed by sentence breaks, so the backup models are not needed for that. English to Bengali needs a check with everyday speech |
+| Bengali text is poor | Does not apply: the user found it correct |
+| Translation is poor | Partly. Bengali to English is fixed by sentence breaks, so the backup models are not needed for that. English to Bengali is good for casual speech, weaker for technical words |
 
 ## What this changes
 
@@ -78,9 +92,13 @@ These clips were mostly course descriptions. Casual English was not tested.
   tests based on clips 2, 3 and 5. The hand-made breaks above show the
   benefit, but automatic breaks are not built or tested yet.
 
+## Ready for Phase 2
+
+- Computer audio capture works: a quiet test tone played through the default output was captured exactly.
+- `SoundCard` names the computer audio source after the output, plus `.monitor`. Looking it up by the
+  speaker's own name fails.
+
 ## Not tested yet
 
-- What was really said, compared with the text
-- Short English clips: all five were over 20 seconds, and the plan asks for 5 to 15
-- Casual English, background noise and names, unless some clips included them
-- Automatic language detection on the user's voice
+- Background noise and names, unless some clips included them
+- Speech from a video or meeting, which is part of Phase 2
