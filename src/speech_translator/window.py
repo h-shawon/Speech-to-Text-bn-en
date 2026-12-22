@@ -6,15 +6,19 @@ import datetime as dt
 import logging
 import math
 import threading
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
-from PySide6.QtCore import QStandardPaths, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QGuiApplication, QKeySequence, QPalette, QShortcut
+from PySide6.QtCore import QMimeData, QRectF, QSize, QStandardPaths, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QFont, QGuiApplication, QKeySequence, QPainter, QPalette, QShortcut, QTextBlockFormat, QTextCharFormat,
+    QTextCursor,
+)
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
-    QHBoxLayout, QHeaderView, QLabel, QMessageBox, QProgressBar, QPushButton, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel,
+    QMessageBox, QProgressBar, QPushButton, QSplitter, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from .audio import OTHERS, YOU, AudioProblem, Device, list_devices, saved_device
@@ -25,9 +29,10 @@ log = logging.getLogger(__name__)
 
 SOURCES = [("Both", "both"), ("Microphone", "mic"), ("Computer audio", "computer")]
 LANGUAGES = [("Detect", "detect"), ("Bengali", "bn"), ("English", "en")]
-WHO, ORIGINAL, TRANSLATION = range(3)
 NO_WORDS = "(no words recognised)"
+NOTHING = "–"  # the translation of a line without words
 TRANSLATING = "Translating..."
+TYPE_EVERY = 40  # milliseconds between the words of new text
 CLOSE_WITHIN = 30  # seconds given to each thread when closing. Loading a model cannot be interrupted
 
 # What the window is doing.
@@ -61,10 +66,162 @@ def translation(line: Line) -> str:
     return line.translation or line.problem or TRANSLATING
 
 
-def as_text(lines: list[Line]) -> str:
-    """Lines as they are copied and saved: the same words as in the window."""
-    blocks = ["\n".join(part for part in (who(line), original(line), translation(line)) if part) for line in lines]
+def as_text(lines: list[Line], translated: bool = True) -> str:
+    """Lines as they are saved: when, who, the original and, if wanted, its translation."""
+    blocks = ["\n".join(part for part in (who(line), original(line), translated and translation(line)) if part)
+              for line in lines]
     return "\n\n".join(blocks) + "\n"
+
+
+class Switch(QCheckBox):
+    """A check box drawn as an on/off switch."""
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt's name
+        text = self.fontMetrics().size(Qt.TextFlag.TextShowMnemonic, self.text())
+        return QSize(self._track().width() + 8 + text.width() + 4, max(text.height(), self._track().height()) + 6)
+
+    minimumSizeHint = sizeHint  # noqa: N815
+
+    def hitButton(self, pos) -> bool:  # noqa: N802
+        return self.rect().contains(pos)
+
+    def _track(self) -> QSize:
+        height = self.fontMetrics().height()
+        return QSize(round(height * 1.9), height)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        colours, size = self.palette(), self._track()
+        track = QRectF(1, (self.height() - size.height()) / 2, size.width(), size.height())
+        on = self.isChecked()
+        painter.setPen(colours.color(QPalette.ColorRole.Text if self.hasFocus() else QPalette.ColorRole.PlaceholderText))
+        painter.setBrush(colours.brush(QPalette.ColorRole.Highlight if on else QPalette.ColorRole.Base))
+        painter.drawRoundedRect(track, track.height() / 2, track.height() / 2)
+        knob = QRectF(0, 0, track.height() - 6, track.height() - 6)
+        knob.moveCenter(track.center())
+        knob.moveLeft(track.right() - knob.width() - 3 if on else track.left() + 3)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(colours.brush(QPalette.ColorRole.HighlightedText if on else QPalette.ColorRole.PlaceholderText))
+        painter.drawEllipse(knob)
+        painter.setPen(colours.color(QPalette.ColorRole.WindowText))
+        painter.drawText(self.rect().adjusted(size.width() + 9, 0, 0, 0),
+                         Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextShowMnemonic, self.text())
+
+
+class Section(QTextEdit):
+    """The original text or the translation: one paragraph for each line, which can be selected but not edited.
+
+    Text appears word by word. Whole words, because half a Bengali word can look wrong.
+    """
+
+    def __init__(self, name: str, hint: str) -> None:
+        super().__init__(readOnly=True, placeholderText=hint)
+        self.setAccessibleName(name)
+        self.setFont(reading_font())
+        self.setUndoRedoEnabled(False)
+        self.setTabChangesFocus(True)
+        self.setMinimumHeight(70)
+        self._texts: list[tuple[str, bool]] = []  # the full text of each row, and whether it is quiet
+        self._words: deque[tuple[int, str, bool]] = deque()  # still to be typed: row, text, whether it starts the row
+        self._typing = QTimer(self, interval=TYPE_EVERY)
+        self._typing.timeout.connect(self._type)
+        self._follow = True  # keep the newest line in view
+        scroll = self.verticalScrollBar()
+        scroll.valueChanged.connect(self._scrolled)
+        scroll.rangeChanged.connect(self._range_changed)
+
+    def write(self, row: int, text: str, quiet: bool) -> None:
+        """Write or replace one line. Rows are added in order."""
+        text = " ".join(text.split())  # one paragraph, whatever the text holds
+        if row == len(self._texts):
+            self._texts.append((text, quiet))
+        elif self._texts[row] != (text, quiet):
+            self._texts[row] = (text, quiet)
+            self._words = deque(word for word in self._words if word[0] != row)
+        else:
+            return
+        if quiet:
+            self._put(row, text, True)
+            return
+        if row >= self.document().blockCount():
+            self._put(row, "", True)  # rows are typed in turn, so each needs its place now
+        self._words.extend((row, word if i == 0 else f" {word}", i == 0) for i, word in enumerate(text.split()))
+        self._typing.start()
+
+    def finish(self) -> None:
+        """Show at once everything that is still being typed."""
+        self._type(len(self._words))
+
+    def _type(self, count: int = 0) -> None:
+        """Show the next word, or several if many are waiting, so that the text never falls far behind."""
+        for _ in range(count or min(len(self._words), 1 + len(self._words) // 30)):
+            self._put(*self._words.popleft())
+        if not self._words:
+            self._typing.stop()
+
+    def _put(self, row: int, text: str, whole: bool) -> None:
+        """Make `text` the whole of a row, or add it to the end of the row."""
+        with self._selection_kept():
+            cursor = QTextCursor(self.document())
+            cursor.beginEditBlock()
+            if row == self.document().blockCount():
+                cursor.movePosition(QTextCursor.MoveOperation.End)
+                cursor.insertBlock()
+            cursor.setPosition(self.document().findBlockByNumber(row).position())
+            cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor if whole else
+                                QTextCursor.MoveMode.MoveAnchor)
+            if whole:
+                spacing = QTextBlockFormat()
+                spacing.setBottomMargin(6)
+                cursor.setBlockFormat(spacing)
+            cursor.insertText(text, self._colour(self._texts[row][1]))
+            cursor.endEditBlock()
+
+    @contextmanager
+    def _selection_kept(self) -> Iterator[None]:
+        """Text selected up to the end must not take in what is added there."""
+        chosen, place = self.textCursor(), self.verticalScrollBar().value()
+        start, end = chosen.anchor(), chosen.position()
+        at_end = chosen.hasSelection() and chosen.selectionEnd() == self.document().characterCount() - 1
+        yield
+        if at_end and max(start, end) < self.document().characterCount():
+            chosen.setPosition(start)
+            chosen.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            self.setTextCursor(chosen)
+            if not self._follow:
+                self.verticalScrollBar().setValue(place)
+
+    def _colour(self, quiet: bool) -> QTextCharFormat:
+        colour = QTextCharFormat()
+        colour.setForeground(self.palette().brush(
+            QPalette.ColorRole.PlaceholderText if quiet else QPalette.ColorRole.Text))
+        return colour
+
+    def empty(self) -> None:
+        self._typing.stop()
+        self._words.clear()
+        self._texts.clear()
+        self.clear()
+        self._follow = True
+
+    def selected_or_all(self) -> str:
+        if self.textCursor().hasSelection():
+            return self.textCursor().selection().toPlainText()
+        self.finish()
+        return self.toPlainText()
+
+    def createMimeDataFromSelection(self) -> QMimeData:  # noqa: N802 - Qt's name
+        data = QMimeData()  # without the colours, which could be unreadable where it is pasted
+        data.setText(self.textCursor().selection().toPlainText())
+        return data
+
+    def _scrolled(self, value: int) -> None:
+        self._follow = value >= self.verticalScrollBar().maximum() - 4
+
+    def _range_changed(self, _low: int, high: int) -> None:
+        if self._follow:
+            self.verticalScrollBar().setValue(high)
 
 
 class SettingsDialog(QDialog):
@@ -124,9 +281,8 @@ class MainWindow(QWidget):
         self._cleared = 0  # lines up to this id were cleared, so late translations of them are ignored
         self._unsaved = False
         self._waiting = 0
-        self._loading = {"speech", "translation"}
+        self._loading = {"speech", "translation"} if self.settings.translate else {"speech"}
         self._problems: dict[str, str] = {}  # shown above the lines, by part
-        self._follow = True  # keep the newest line in view
         self._save_then_close = False
         self._ending = False  # closing has begun
         self._ended = False  # every thread has ended
@@ -141,6 +297,7 @@ class MainWindow(QWidget):
 
         self.pipeline = make_pipeline(self._event.emit)
         self.pipeline.language = self.settings.language
+        self.pipeline.translate = self.settings.translate
         self.pipeline.start()  # loads the models in the background
 
     # ------------------------------------------------------------ the parts of the window
@@ -156,6 +313,9 @@ class MainWindow(QWidget):
         self.start_button = QPushButton("&Start")
         self.start_button.setMinimumWidth(110)
         self.start_button.clicked.connect(self._start_or_stop)
+        self.translate = Switch("&Translate", toolTip="Show a translation below the original")
+        self.translate.setChecked(self.settings.translate)
+        self.translate.toggled.connect(self._set_translate)
         self.on_top = QCheckBox("&Keep on top")
         self.on_top.setChecked(self.settings.keep_on_top)
         self.on_top.toggled.connect(self._set_on_top)
@@ -171,6 +331,8 @@ class MainWindow(QWidget):
             top.addWidget(box)
             top.addSpacing(12)
         top.addWidget(self.start_button)
+        top.addSpacing(12)
+        top.addWidget(self.translate)
         top.addStretch()
         top.addWidget(self.on_top)
         top.addWidget(self.settings_button)
@@ -194,43 +356,42 @@ class MainWindow(QWidget):
         row.addWidget(self.notice_text, 1)
         row.addWidget(self.retry_button)
 
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["Time", "Original", "Translation"])
-        self.table.setFont(reading_font())
-        self.table.verticalHeader().hide()
-        self.table.setWordWrap(True)
-        self.table.setTextElideMode(Qt.TextElideMode.ElideNone)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.table.setTabKeyNavigation(False)
-        header = self.table.horizontalHeader()
-        header.setSectionsClickable(False)
-        header.setHighlightSections(False)
-        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        header.setSectionResizeMode(WHO, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(ORIGINAL, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(TRANSLATION, QHeaderView.ResizeMode.Stretch)
-        header.resizeSection(WHO, self.table.fontMetrics().horizontalAdvance("00:00  Others") + 24)
-        # When the width changes, so do the row heights. Wait until the resizing pauses, because it is slow.
-        self._fit_rows = QTimer(self, interval=60, singleShot=True)
-        self._fit_rows.timeout.connect(self.table.resizeRowsToContents)
-        header.sectionResized.connect(lambda *_: self._fit_rows.start())
-        scroll = self.table.verticalScrollBar()
-        scroll.valueChanged.connect(self._scrolled)
-        scroll.rangeChanged.connect(self._range_changed)
+        self.original = Section("Original", "What is said appears here.")
+        self.translation = Section("Translation", "The translation appears here.")
+        self.copy_original = QPushButton("&Copy")
+        self.copy_translation = QPushButton("Co&py")
+        self.sections = QSplitter(Qt.Orientation.Vertical, childrenCollapsible=False)
+        for name, section, button in (("Original", self.original, self.copy_original),
+                                      ("Translation", self.translation, self.copy_translation)):
+            button.setToolTip("Copy the selected text, or all of this section")
+            button.setAccessibleName(f"Copy {name.lower()}")
+            button.clicked.connect(lambda _=False, n=name, s=section: self._copy(n, s))
+            title = QLabel(name)
+            bold = title.font()
+            bold.setBold(True)
+            title.setFont(bold)
+            heading = QHBoxLayout()
+            heading.addWidget(title, 1)
+            heading.addWidget(button)
+            part = QWidget()
+            inside = QVBoxLayout(part)
+            inside.setContentsMargins(0, 0, 0, 0)
+            inside.addLayout(heading)
+            inside.addWidget(section, 1)
+            self.sections.addWidget(part)
+        self.sections.setSizes([1000, 1000])  # equal shares
+        self.translation_part = part
+        part.setVisible(self.settings.translate)
+        self._sized = self.settings.translate
 
         self.status = QLabel()
-        self.copy_button = QPushButton("&Copy", toolTip="Copy the selected lines, or all of them")
-        self.copy_button.clicked.connect(self._copy)
         self.clear_button = QPushButton("Cle&ar")
         self.clear_button.clicked.connect(self._clear)
         self.save_button = QPushButton("Sa&ve")
         self.save_button.clicked.connect(self._save)
         bottom = QHBoxLayout()
         bottom.addWidget(self.status, 1)
-        for button in (self.copy_button, self.clear_button, self.save_button):
+        for button in (self.clear_button, self.save_button):
             bottom.addWidget(button)
         self._message = ""
         self._message_timer = QTimer(self, interval=4000, singleShot=True)
@@ -240,9 +401,8 @@ class MainWindow(QWidget):
         layout.addLayout(top)
         layout.addLayout(levels)
         layout.addWidget(self.notice)
-        layout.addWidget(self.table, 1)
+        layout.addWidget(self.sections, 1)
         layout.addLayout(bottom)
-        QShortcut(QKeySequence.StandardKey.Copy, self, self._copy)
         QShortcut(QKeySequence.StandardKey.Save, self, self._save)
 
     @staticmethod
@@ -261,7 +421,7 @@ class MainWindow(QWidget):
         self.start_button.setEnabled(self.state == LISTENING or idle and "speech" not in self._problems)
         self.source.setEnabled(idle)
         self.settings_button.setEnabled(idle)
-        for button in (self.copy_button, self.clear_button, self.save_button):
+        for button in (self.copy_original, self.copy_translation, self.clear_button, self.save_button):
             button.setEnabled(bool(self.lines))
         used = self.source.currentData()
         for label, source in ((YOU, "mic"), (OTHERS, "computer")):
@@ -381,6 +541,19 @@ class MainWindow(QWidget):
         self.settings.language = self.pipeline.language = self.language.currentData()
         self.settings.save()
 
+    def _set_translate(self, on: bool) -> None:
+        """Show or hide the translation. While it is off, nothing is translated."""
+        self.settings.translate = on
+        self.settings.save()
+        self.translation_part.setVisible(on)
+        if on and not self._sized:  # later, the user's own sizes are kept
+            self._sized = True
+            self.sections.setSizes([1000, 1000])
+        self._problems.pop("translation", None)
+        (self._loading.add if on else self._loading.discard)("translation")
+        self.pipeline.set_translate(on)
+        self._refresh()
+
     def _open_settings(self) -> None:
         self.settings_button.setEnabled(False)
 
@@ -416,6 +589,8 @@ class MainWindow(QWidget):
             self._problems.pop(event.part, None)
             if event.note:
                 self._problems["note"] = event.note
+        elif isinstance(event, Failed) and event.part == "translation" and not self.settings.translate:
+            pass  # switched off while its models were loading
         elif isinstance(event, Failed):
             self._loading.discard(event.part)
             self._problems[event.part] = event.problem + (
@@ -434,21 +609,11 @@ class MainWindow(QWidget):
             return
         row = self._rows.get(line.id)
         if row is None:
-            row = self._rows[line.id] = self.table.rowCount()
-            self.table.insertRow(row)
-            for column in range(3):
-                item = QTableWidgetItem()
-                item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-                self.table.setItem(row, column, item)
+            row = self._rows[line.id] = len(self._rows)
         self.lines[line.id] = line
         self._unsaved = True
-        for column, text, quiet in ((WHO, who(line), True), (ORIGINAL, original(line), not line.text),
-                                    (TRANSLATION, translation(line), not line.translation)):
-            item = self.table.item(row, column)
-            item.setText(text)
-            role = QPalette.ColorRole.PlaceholderText if quiet else QPalette.ColorRole.Text
-            item.setForeground(self.table.palette().brush(role))
-        self.table.resizeRowToContents(row)
+        self.original.write(row, original(line), not line.text)
+        self.translation.write(row, translation(line) or NOTHING, not line.translation)
 
     def _retry(self) -> None:
         self._problems.pop("translation", None)
@@ -456,24 +621,12 @@ class MainWindow(QWidget):
         self.pipeline.retry_translation()
         self._refresh()
 
-    # ------------------------------------------------------------ following new lines
-
-    def _scrolled(self, value: int) -> None:
-        self._follow = value >= self.table.verticalScrollBar().maximum() - 4
-
-    def _range_changed(self, _low: int, high: int) -> None:
-        if self._follow:
-            self.table.verticalScrollBar().setValue(high)
-
     # ------------------------------------------------------------ copy, clear and save
 
-    def _copy(self) -> None:
-        if not self.lines:
-            return
-        rows = {index.row() for index in self.table.selectionModel().selectedRows()}
-        chosen = [line for line in self.lines.values() if not rows or self._rows[line.id] in rows]
-        QGuiApplication.clipboard().setText(as_text(chosen))
-        self._say("Copied 1 line." if len(chosen) == 1 else f"Copied {len(chosen)} lines.")
+    def _copy(self, name: str, section: Section) -> None:
+        selected = section.textCursor().hasSelection()
+        QGuiApplication.clipboard().setText(section.selected_or_all())
+        self._say(f"Copied the selected {name.lower()} text." if selected else f"Copied the {name.lower()} text.")
 
     def _clear(self) -> None:
         if self._unsaved and QMessageBox.question(
@@ -482,10 +635,12 @@ class MainWindow(QWidget):
                 QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
             return
         self._cleared = max(self.lines, default=self._cleared)
+        self.pipeline.forget_up_to = self._cleared
         self.lines.clear()
         self._rows.clear()
-        self.table.setRowCount(0)
-        self._unsaved, self._follow = False, True
+        self.original.empty()
+        self.translation.empty()
+        self._unsaved = False
         self._refresh()
 
     def _save(self) -> bool:
@@ -500,7 +655,7 @@ class MainWindow(QWidget):
         if not path:
             return False
         try:
-            Path(path).write_text(as_text(list(self.lines.values())), encoding="utf-8")
+            Path(path).write_text(as_text(list(self.lines.values()), self.settings.translate), encoding="utf-8")
         except OSError:
             log.exception("could not save")
             QMessageBox.warning(self, "Save", "The file could not be saved there. Check that the folder still exists, "

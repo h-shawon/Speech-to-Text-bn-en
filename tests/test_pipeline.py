@@ -166,6 +166,46 @@ def test_retry_translates_the_lines_that_missed_out(make):
         (1, "en:one", None), (2, "en:two", None)]
 
 
+def test_nothing_is_loaded_or_translated_while_translation_is_off(make):
+    loaded = []
+    p = Pipeline(events := [].append, "en", FakeSpeech, lambda: loaded.append(1) or FakeTranslator(), translate=False)
+    got = events.__self__
+    p.start()
+    for name in ("one", "two", "three"):
+        p.submit(segment(name))
+    finish(p)
+    assert not loaded and [e.text for e in lines(got)] == ["one", "two", "three"] and Waiting(0) in got
+    p.forget_up_to = 1  # cleared by the user
+    p.set_translate(True)
+    p.submit(segment("four"))
+    finish(p)
+    assert [e.translation for e in lines(got) if e.translation] == ["en:two", "en:three", "en:four"]
+    assert loaded == [1]
+    assert p.close(timeout=5)
+
+
+def test_closing_does_not_wait_for_old_lines_to_be_translated(make):
+    begun, go, done = threading.Event(), threading.Event(), []
+
+    class Slow:
+        def translate(self, text, source):
+            begun.set()
+            go.wait(5)
+            done.append(text)
+            return text
+
+    p = Pipeline(lambda e: None, "en", FakeSpeech, Slow, translate=False)
+    p.start()
+    for i in range(20):
+        p.submit(segment(f"s{i}"))
+    finish(p)
+    p.set_translate(True)
+    assert begun.wait(5)
+    p._skip.set()
+    go.set()
+    assert p.close(timeout=5, finish=False) and done == ["s0"]
+
+
 def test_one_failure_does_not_stop_the_rest(make):
     p, events, _ = make()
     for name in ("crash", "bad", "good", ""):

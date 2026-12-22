@@ -2,6 +2,22 @@
 
 Tested on 22 December 2026 with `uv run python -m speech_translator`. Steps are in `docs/phase4.md`.
 
+## Changes after the first version
+
+Asked for after trying the window:
+
+- The original is above the translation, each with its own Copy button. The time and speaker are only in saved files.
+- A Translate switch, off at first. While it is off, nothing is translated and the section is hidden.
+- Text and translations appear word by word, after each pause in speech.
+
+**Repeated words, fixed.** Pressing Stop in the middle of a sentence could make the speech model repeat its last
+words many times: three app runs in a row with the same recording. Speech that ends without any silence causes it.
+Half a second of silence is now added, the length of the text is limited, and repeats are cut from text that is far
+too long for its speech. Afterwards, that recording and 13 other cut-off pieces of real Bengali had no repeats, and 19 short
+phrases were all given the right language. The last word or two of a cut-off sentence can still be wrong.
+
+These changes were checked with recordings, not the real microphone.
+
 ## Hand test
 
 Phase 4 was accepted without detailed results, so these are **not confirmed by hand**: speaking into the real
@@ -24,7 +40,7 @@ English through virtual devices, not the real microphone.
 | Network connections | None |
 | Loading the models | About 11 seconds |
 
-The 134 automated tests pass. They use made-up models and devices for the window, so they do not prove that
+The automated tests pass (134 then, 155 after the changes above). They use made-up models and devices for the window, so they do not prove that
 real devices work.
 
 ## Slow graphics card

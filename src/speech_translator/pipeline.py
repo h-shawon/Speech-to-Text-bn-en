@@ -73,7 +73,7 @@ class Finished:
 Event = Line | Ready | Failed | Waiting | Finished
 
 _END = object()  # goes through both queues after the last segment of a recording
-_RETRY = object()  # asks the translation thread to load its models again
+_RETRY = object()  # asks the translation thread to load its models, if needed, and translate what missed out
 _QUIT = object()
 
 
@@ -84,8 +84,11 @@ class Pipeline:
     """
 
     def __init__(self, on_event: Callable[[Event], None], language: str = "detect",
-                 load_speech: Callable = load_transcriber, load_translation: Callable = Translator) -> None:
+                 load_speech: Callable = load_transcriber, load_translation: Callable = Translator,
+                 translate: bool = True) -> None:
         self.language = language  # "bn", "en" or "detect"; may be changed at any time
+        self.translate = translate  # change it with set_translate()
+        self.forget_up_to = 0  # lines up to this id need no translation any more
         self.recorders: list[Recorder] = []
         self._on_event = on_event
         self._load_speech, self._load_translation = load_speech, load_translation
@@ -94,6 +97,7 @@ class Pipeline:
         self._ids = itertools.count(1)
         self._previous: dict[str, str] = {}  # the last language heard from each source
         self._untranslated: list[Line] = []  # used only by the translation thread
+        self._tried_loading = False  # the translation models; also only used there
         self._skip = threading.Event()  # set when closing without finishing the queue
         self._waiting = 0
         self._waiting_lock = threading.Lock()
@@ -142,6 +146,15 @@ class Pipeline:
     def retry_translation(self) -> None:
         """Load the translation models again, and translate the lines that missed out."""
         self._text_queue.put(_RETRY)
+
+    def set_translate(self, on: bool) -> None:
+        """Switch translation on or off. The models are first loaded when it is needed.
+
+        Switching it on also translates the lines written down while it was off.
+        """
+        self.translate = on
+        if on:
+            self._text_queue.put(_RETRY)
 
     def close(self, timeout: float | None = None, finish: bool = True) -> bool:
         """Stop and end the threads. The queue is finished first, unless `finish` is False.
@@ -243,7 +256,7 @@ class Pipeline:
         return language, add_breaks(result.text, gaps, at_end=segment.at_pause)
 
     def _translation_work(self) -> None:
-        translator = self._load_translator()
+        translator = self._load_translator() if self.translate else None
         while True:
             item = self._text_queue.get()
             if item is _QUIT:
@@ -256,21 +269,31 @@ class Pipeline:
                 if item is not _RETRY:
                     self._change_waiting(-1)
             elif item is _RETRY:
-                translator = self._load_translator()
-                if translator:
-                    missed, self._untranslated = self._untranslated, []
-                    for line in missed:
-                        self._translate(translator, line)
+                if not self.translate:
+                    continue  # switched off again already
+                if translator is None:
+                    translator = self._load_translator()
+                else:
+                    self._send(Ready("translation"))
+                missed, self._untranslated = self._untranslated, []
+                for line in missed:
+                    self._translate(translator, line)
             else:
                 self._translate(translator, item)
                 self._change_waiting(-1)
 
     def _load_translator(self):
+        self._tried_loading = True
         translator, problem = self._load(self._load_translation)
         self._send(Failed("translation", problem) if problem else Ready("translation"))
         return translator
 
     def _translate(self, translator, line: Line) -> None:
+        if self._skip.is_set() or line.id <= self.forget_up_to:
+            return
+        if not self.translate or not self._tried_loading:  # off, or just switched on: _RETRY will come
+            self._untranslated.append(line)
+            return
         try:
             if translator is None:
                 raise ModelProblem("there is no translation model.")

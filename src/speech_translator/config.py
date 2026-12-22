@@ -22,6 +22,7 @@ def settings_file() -> Path:
 class Settings:
     source: str = "both"  # "mic", "computer" or "both"
     language: str = "detect"  # "bn", "en" or "detect"
+    translate: bool = False  # show and make translations
     mic_id: str = ""  # empty: the system default
     mic_name: str = ""
     speaker_id: str = ""

@@ -73,7 +73,7 @@ def make(app, monkeypatch):
 
     def build(speech=None, translation=FakeTranslator, **settings):
         speech = speech or FakeSpeech()
-        w = MainWindow(Settings(**{"language": "en", **settings}), lambda on_event: Pipeline(
+        w = MainWindow(Settings(**{"language": "en", "translate": True, **settings}), lambda on_event: Pipeline(
             on_event, load_speech=speech if callable(speech) else lambda: speech, load_translation=translation))
         w.speech = speech
         windows.append(w)
@@ -111,12 +111,21 @@ def listening(w):
 
 
 def cells(w, row):
-    return [w.table.item(row, column).text() for column in range(3)]
+    w.original.finish()  # do not wait for the typing
+    w.translation.finish()
+    return [s.document().findBlockByNumber(row).text() for s in (w.original, w.translation)]
+
+
+def height(section, row):
+    section.finish()
+    return section.document().documentLayout().blockBoundingRect(section.document().findBlockByNumber(row)).height()
 
 
 def add(w, count, first=1, **options):
     for i in range(first, first + count):
         w._on_event(Line(i, YOU, AT, 1.0, "en", f"text {i}", **{"translation": f"other {i}", **options}))
+    w.original.finish()
+    w.translation.finish()
 
 
 def answer(monkeypatch, button):
@@ -131,9 +140,9 @@ def test_a_whole_session(make):
     assert w.start_button.text() == "&Stop" and not w.source.isEnabled()
     recorders[OTHERS].say(1)
     recorders[YOU].say(2)
-    until(lambda: w.table.rowCount() == 2 and cells(w, 1)[2] == "en:text 2")
-    assert cells(w, 0) == ["10:42  Others", "text 1", "en:text 1"]
-    assert cells(w, 1) == ["10:42  You", "text 2", "en:text 2"]
+    until(lambda: len(w.lines) == 2 and cells(w, 1)[1] == "en:text 2")
+    assert cells(w, 0) == ["text 1", "en:text 1"]
+    assert cells(w, 1) == ["text 2", "en:text 2"]
     click(w.start_button)
     until(lambda: w.state == IDLE)
     assert w.start_button.text() == "&Start" and w.status.text() == "Ready."
@@ -153,15 +162,15 @@ def test_the_window_answers_while_the_models_work_and_stop_finishes_the_queue(ma
     assert "Finishing" in w.status.text() and not w.start_button.isEnabled()
     w.speech.go.set()
     until(lambda: w.state == IDLE)
-    assert [cells(w, r)[2] for r in range(3)] == ["en:text 0", "en:text 1", "en:text 2"]
+    assert [cells(w, r)[1] for r in range(3)] == ["en:text 0", "en:text 1", "en:text 2"]
 
 
 def test_the_original_is_shown_before_its_translation(make):
     w = make()
     add(w, 1, translation=None)
-    assert cells(w, 0) == ["10:42  You", "text 1", "Translating..."]
+    assert cells(w, 0) == ["text 1", "Translating..."]
     add(w, 1)
-    assert w.table.rowCount() == 1 and cells(w, 0)[2] == "other 1"
+    assert len(w.lines) == 1 and cells(w, 0)[1] == "other 1"
 
 
 def test_loading_is_shown_and_start_works_meanwhile(make):
@@ -179,7 +188,7 @@ def test_loading_is_shown_and_start_works_meanwhile(make):
     w.pipeline.recorders[0].say(1)
     until(lambda: "Catching up: 1 waiting" in w.status.text())
     ready.set()
-    until(lambda: w.table.rowCount() == 1)
+    until(lambda: len(w.lines) == 1)
 
 
 def test_a_missing_translation_model_can_be_retried(make):
@@ -194,11 +203,11 @@ def test_a_missing_translation_model_can_be_retried(make):
     recorders = listening(w)
     assert w.notice.isVisible() and "Translation model missing" in w.notice_text.text()
     recorders[YOU].say(1)
-    until(lambda: w.table.rowCount() == 1 and "Not translated" in cells(w, 0)[2])
-    assert cells(w, 0)[1] == "text 1"
+    until(lambda: len(w.lines) == 1 and "Not translated" in cells(w, 0)[1])
+    assert cells(w, 0)[0] == "text 1"
     found.set()
     click(w.retry_button)
-    until(lambda: cells(w, 0)[2] == "en:text 1")
+    until(lambda: cells(w, 0)[1] == "en:text 1")
     assert not w.notice.isVisible()
 
 
@@ -257,13 +266,14 @@ def test_language_can_change_while_listening(make):
     recorders = listening(w)
     w.language.setCurrentIndex(w.language.findData("bn"))
     recorders[YOU].say(1)
-    until(lambda: w.table.rowCount() == 1 and cells(w, 0)[2].startswith("bn:"))
+    until(lambda: len(w.lines) == 1 and cells(w, 0)[1].startswith("bn:"))
     assert Settings.load().language == "bn"
 
 
-def test_new_lines_are_followed_until_the_user_scrolls_up(make):
+@pytest.mark.parametrize("section", ["original", "translation"])
+def test_new_lines_are_followed_until_the_user_scrolls_up(make, section):
     w = make()
-    bar = w.table.verticalScrollBar()
+    bar = getattr(w, section).verticalScrollBar()
     add(w, 60)
     QTest.qWait(100)
     assert bar.maximum() > 0 and bar.value() == bar.maximum()
@@ -276,38 +286,175 @@ def test_new_lines_are_followed_until_the_user_scrolls_up(make):
     add(w, 5, first=66)
     QTest.qWait(100)
     assert bar.value() == bar.maximum()
+    w.resize(w.width() // 2, w.height())  # longer now, and still at the end
+    QTest.qWait(100)
+    assert bar.value() == bar.maximum()
 
 
 def test_long_text_is_shown_in_full(make):
     w = make()
     add(w, 1)
-    short = w.table.rowHeight(0)
+    short = height(w.original, 0)
     w._on_event(Line(2, YOU, AT, 1.0, "bn", "আমাদের গ্রামের নাম শিমুলপুর। " * 12, "Our village. " * 12))
-    tall = w.table.rowHeight(1)
-    assert tall > 3 * short
+    tall = height(w.original, 1)
+    assert tall > 2 * short
     w.resize(w.width() * 2, w.height())
     QTest.qWait(200)
-    assert w.table.rowHeight(1) < tall
+    assert height(w.original, 1) < tall
 
 
-def test_the_saved_file_and_the_copy_match_the_window(make, monkeypatch, tmp_path):
+def test_the_saved_file_has_the_time_the_original_and_the_translation(make, monkeypatch, tmp_path):
     w = make()
-    add(w, 2)
-    w._on_event(Line(3, OTHERS, AT, 1.0, "bn", "ধন্যবাদ।", "Thank you."))
-    w._on_event(Line(4, OTHERS, AT, 1.0, "en"))
+    w._on_event(Line(1, OTHERS, AT, 1.0, "bn", "ধন্যবাদ।", "Thank you."))
+    w._on_event(Line(2, YOU, AT, 1.0, "en"))
     file = tmp_path / "meeting.txt"
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(file), ""))
     click(w.save_button)
-    saved = file.read_text(encoding="utf-8")
-    shown = ["\n".join(c for c in cells(w, r) if c) for r in range(w.table.rowCount())]
-    assert saved == "\n\n".join(shown) + "\n"
-    assert "10:42  Others\nধন্যবাদ।\nThank you." in saved and "(no words recognised)" in saved
+    assert file.read_text(encoding="utf-8") == (
+        "10:42  Others\nধন্যবাদ।\nThank you.\n\n10:42  You\n(no words recognised)\n")
     assert Settings.load().save_folder == str(tmp_path)
-    click(w.copy_button)
-    assert QApplication.clipboard().text() == saved
-    w.table.selectRow(2)
-    click(w.copy_button)
-    assert QApplication.clipboard().text() == "10:42  Others\nধন্যবাদ।\nThank you.\n"
+
+
+def test_each_section_has_its_own_copy_button(make):
+    w = make()
+    assert not w.copy_original.isEnabled() and not w.copy_translation.isEnabled()
+    w._on_event(Line(1, OTHERS, AT, 1.0, "bn", "ধন্যবাদ।", "Thank you."))
+    w._on_event(Line(2, YOU, AT, 1.0, "en"))
+    click(w.copy_original)
+    assert QApplication.clipboard().text() == "ধন্যবাদ।\n(no words recognised)"
+    click(w.copy_translation)
+    assert QApplication.clipboard().text() == "Thank you.\n–"
+
+
+def test_selected_text_can_be_copied_and_is_not_changed_by_new_lines(make):
+    w = make()
+    add(w, 2)
+    w.original.setFocus()
+    w.original.selectAll()
+    add(w, 1, first=3)
+    click(w.copy_original)
+    assert QApplication.clipboard().text() == "text 1\ntext 2"
+    QApplication.clipboard().clear()
+    QTest.keyClick(w.original, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+    data = QApplication.clipboard().mimeData()
+    assert data.text() == "text 1\ntext 2" and not data.hasHtml()
+
+
+def test_translation_is_off_until_it_is_switched_on(make, monkeypatch, tmp_path):
+    loaded = []
+    w = make(translation=lambda: loaded.append(1) or FakeTranslator(), translate=False)
+    assert not Settings().translate and not w.translate.isChecked() and not w.translation.isVisible()
+    recorders = listening(w)
+    recorders[YOU].say(1)
+    until(lambda: len(w.lines) == 1 and w._waiting == 0)
+    assert not loaded and w.lines[1].translation is None and w.status.text() == "Listening."
+    file = tmp_path / "plain.txt"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(file), ""))
+    click(w.save_button)
+    assert file.read_text() == "10:42  You\ntext 1\n"
+
+    click(w.translate)
+    assert w.translation.isVisible() and w.translation.height() > 100 and Settings.load().translate
+    until(lambda: cells(w, 0)[1] == "en:text 1")  # said while it was off
+    recorders[YOU].say(2)
+    until(lambda: len(w.lines) == 2 and cells(w, 1)[1] == "en:text 2")
+
+    w.sections.setSizes([100, 300])
+    sizes = w.sections.sizes()
+    click(w.translate)
+    assert not w.translation.isVisible() and not Settings.load().translate
+    recorders[YOU].say(3)
+    until(lambda: len(w.lines) == 3 and w._waiting == 0)
+    assert w.lines[3].translation is None
+    click(w.translate)
+    until(lambda: cells(w, 2)[1] == "en:text 3")
+    assert sizes[0] != sizes[1] and w.sections.sizes() == sizes
+    assert loaded == [1] and not w._loading  # the models are loaded once
+
+
+def test_switching_translation_off_hides_its_problem_and_on_tries_again(make):
+    w = make(translation=lambda: (_ for _ in ()).throw(ModelProblem("Translation model missing")))
+    until(lambda: w.notice.isVisible())
+    click(w.translate)
+    assert not w.notice.isVisible()
+    recorders = listening(w)
+    recorders[YOU].say(1)
+    until(lambda: len(w.lines) == 1 and w._waiting == 0)
+    click(w.translate)
+    until(lambda: w.notice.isVisible() and "Not translated" in cells(w, 0)[1])
+
+
+def test_the_original_is_typed_word_by_word(make):
+    w = make()
+    text = "আমাদের গ্রামের নাম শিমুলপুর। এখানে অনেক মানুষ থাকে।"
+    seen = []
+    w.original.textChanged.connect(lambda: seen.append(w.original.toPlainText()))
+    w._on_event(Line(1, YOU, AT, 1.0, "bn", text))
+    assert not w.original.toPlainText()
+    until(lambda: w.original.toPlainText().startswith("আমাদের গ্রামের"))
+    w._on_event(Line(1, YOU, AT, 1.0, "bn", text, "Our village."))  # its translation does not disturb the typing
+    until(lambda: w.original.toPlainText() == text)
+    words = text.split()
+    assert list(dict.fromkeys(filter(None, seen))) == [" ".join(words[:n]) for n in range(1, len(words) + 1)]
+    assert not w.original._typing.isActive()
+
+
+def test_the_translation_is_typed_in_place_of_translating(make):
+    w = make()
+    for i in (1, 2):
+        w._on_event(Line(i, YOU, AT, 1.0, "bn", f"text {i}"))
+    assert w.translation.toPlainText() == "Translating...\nTranslating..."
+    seen = []
+    w.translation.textChanged.connect(lambda: seen.append(w.translation.toPlainText()))
+    w._on_event(Line(1, YOU, AT, 1.0, "bn", "text 1", "This is our village."))
+    w._on_event(Line(2, YOU, AT, 1.0, "bn", "text 2", "Many people"))
+    until(lambda: not w.translation._words)
+    assert list(dict.fromkeys(seen)) == [
+        "This\nTranslating...", "This is\nTranslating...", "This is our\nTranslating...",
+        "This is our village.\nTranslating...", "This is our village.\nMany", "This is our village.\nMany people"]
+
+
+def test_a_translation_that_changes_while_it_is_typed(make):
+    w = make()
+    w._on_event(Line(1, YOU, AT, 1.0, "bn", "text", "one two three four"))
+    until(lambda: w.translation.toPlainText().startswith("one"))
+    w._on_event(Line(1, YOU, AT, 1.0, "bn", "text", "five six"))
+    until(lambda: not w.translation._words)
+    assert w.translation.toPlainText() == "five six"
+
+
+def test_typing_keeps_up_with_a_lot_of_text(make):
+    w = make()
+    for i in range(1, 31):
+        w._on_event(Line(i, YOU, AT, 1.0, "en", "one two three four five six seven eight nine ten"))
+    until(lambda: not w.original._words, seconds=8)
+    assert w.original.toPlainText().split("\n") == ["one two three four five six seven eight nine ten"] * 30
+
+
+def test_copy_save_and_clear_while_text_is_being_typed(make, monkeypatch, tmp_path):
+    w = make()
+    w._on_event(Line(1, YOU, AT, 1.0, "en", "one two three four"))
+    file = tmp_path / "now.txt"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(file), ""))
+    click(w.save_button)
+    assert "one two three four" in file.read_text()
+    click(w.copy_original)
+    assert QApplication.clipboard().text() == "one two three four"
+    w._on_event(Line(2, YOU, AT, 1.0, "en", "five six seven eight"))
+    w._unsaved = False
+    click(w.clear_button)
+    QTest.qWait(150)
+    assert not w.original.toPlainText()
+    w._on_event(Line(3, YOU, AT, 1.0, "en", "nine ten"))
+    until(lambda: w.original.toPlainText() == "nine ten")
+
+
+def test_a_late_translation_goes_beside_its_own_original(make):
+    w = make()
+    add(w, 3, translation=None)
+    add(w, 1, first=2)
+    assert [cells(w, r)[1] for r in range(3)] == ["Translating...", "other 2", "Translating..."]
+    assert w.translation.document().blockCount() == 3
 
 
 def test_a_save_that_fails_is_explained(make, monkeypatch):
@@ -325,13 +472,13 @@ def test_clear_asks_first_and_ignores_late_translations(make, monkeypatch):
     add(w, 1, translation=None)
     answer(monkeypatch, QMessageBox.StandardButton.Cancel)
     click(w.clear_button)
-    assert w.table.rowCount() == 1
+    assert len(w.lines) == 1
     answer(monkeypatch, QMessageBox.StandardButton.Yes)
     click(w.clear_button)
     add(w, 1)  # its translation arrives late
-    assert w.table.rowCount() == 0 and not w.save_button.isEnabled()
+    assert len(w.lines) == 0 and not w.original.toPlainText() and not w.translation.toPlainText() and not w.save_button.isEnabled()
     add(w, 1, first=2)
-    assert w.table.rowCount() == 1
+    assert len(w.lines) == 1
 
 
 def threads_end(w):
@@ -374,7 +521,7 @@ def test_save_then_close_includes_the_speech_that_was_waiting(make, monkeypatch,
     w = make()
     recorders = listening(w)
     recorders[YOU].say(1)
-    until(lambda: w.table.rowCount() == 1)
+    until(lambda: len(w.lines) == 1)
     w.speech.go.clear()
     recorders[YOU].say(2)
     file = tmp_path / "all.txt"
