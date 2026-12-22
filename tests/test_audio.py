@@ -120,3 +120,12 @@ def test_stop_returns_when_the_device_sends_nothing(system, monkeypatch):
     began = time.monotonic()
     r.stop()
     assert time.monotonic() - began < 3
+
+
+def test_a_saved_device_is_found_by_id_or_explained(system):
+    assert audio.saved_device(False, "mic1", "Webcam").name == "Webcam"
+    assert audio.saved_device(False).name == "Headset"  # none chosen: the default
+    with pytest.raises(AudioProblem, match="Old mic, is not connected"):
+        audio.saved_device(False, "gone", "Old mic")
+    with pytest.raises(AudioProblem):
+        audio.saved_device(True, "mic1", "Webcam")  # a microphone must never be used as computer audio

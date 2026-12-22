@@ -7,6 +7,7 @@ Audio stays in memory: nothing here writes to disk or uses the network.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -15,6 +16,8 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from .segmenter import SAMPLE_RATE, Segment, Segmenter
+
+log = logging.getLogger(__name__)
 
 YOU = "You"  # the microphone
 OTHERS = "Others"  # computer audio
@@ -82,6 +85,17 @@ def find_device(computer_audio: bool, name: str | None = None) -> Device:
     raise AudioProblem(f"No default {kind} is set. Choose one in the sound settings, or by name.")
 
 
+def saved_device(computer_audio: bool, id: str | None = None, name: str | None = None) -> Device:
+    """The device the user chose before, or the default if they chose none."""
+    if not id:
+        return find_device(computer_audio)
+    for device in list_devices():
+        if device.id == id and device.computer_audio == computer_audio:
+            return device
+    kind = "speaker" if computer_audio else "microphone"
+    raise AudioProblem(f"Your chosen {kind}, {name or id}, is not connected. Plug it in, or choose another in Settings.")
+
+
 class Recorder:
     """Records one source in its own thread and passes each speech segment to `on_segment`.
 
@@ -144,8 +158,9 @@ class Recorder:
             self._record()
         except AudioProblem as exc:
             self._error = str(exc)
-        except Exception as exc:  # noqa: BLE001 - the thread must not die silently
-            self._error = f"Recording from {self.device.name} stopped unexpectedly ({exc})."
+        except Exception:  # noqa: BLE001 - the thread must not die silently
+            log.exception("recording stopped")
+            self._error = f"Recording from {self.device.name} stopped unexpectedly. Stop, then start again."
         finally:
             self._finish()
 

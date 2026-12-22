@@ -44,7 +44,7 @@ def main() -> int:
     p.add_argument("--minutes", type=float, help="stop after this long (default: run until Ctrl+C)")
     p.add_argument("--file", type=Path, help="use this audio file instead of live sound")
     args = p.parse_args()
-    logging.basicConfig(level=logging.CRITICAL)  # problems are shown in plain words instead
+    logging.basicConfig(level=logging.ERROR)
 
     devices = {}
     if not args.file:

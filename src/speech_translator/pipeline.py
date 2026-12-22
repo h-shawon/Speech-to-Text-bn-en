@@ -94,6 +94,7 @@ class Pipeline:
         self._ids = itertools.count(1)
         self._previous: dict[str, str] = {}  # the last language heard from each source
         self._untranslated: list[Line] = []  # used only by the translation thread
+        self._skip = threading.Event()  # set when closing without finishing the queue
         self._waiting = 0
         self._waiting_lock = threading.Lock()
         self._idle = threading.Event()  # set while nothing is being recorded or worked on
@@ -114,9 +115,9 @@ class Pipeline:
         """
         if not self._idle.is_set():
             raise RuntimeError("already listening, or still finishing")
+        self.recorders = [Recorder(label, device, self.submit) for label, device in devices.items()]
         self._idle.clear()
         self._stopping = None
-        self.recorders = [Recorder(label, device, self.submit) for label, device in devices.items()]
         for recorder in self.recorders:
             recorder.start()
 
@@ -142,8 +143,13 @@ class Pipeline:
         """Load the translation models again, and translate the lines that missed out."""
         self._text_queue.put(_RETRY)
 
-    def close(self, timeout: float | None = None) -> None:
-        """Stop, finish the queue and end the threads."""
+    def close(self, timeout: float | None = None, finish: bool = True) -> bool:
+        """Stop and end the threads. The queue is finished first, unless `finish` is False.
+
+        Returns whether every thread ended. Each is given `timeout` seconds.
+        """
+        if not finish:
+            self._skip.set()
         self.stop()
         stopping = self._stopping  # the translation thread clears this when it has finished
         if stopping:
@@ -152,6 +158,7 @@ class Pipeline:
         for thread in self._threads:
             if thread.is_alive():
                 thread.join(timeout)
+        return not any(t.is_alive() for t in (*self._threads, *([stopping] if stopping else [])))
 
     # ------------------------------------------------------------ inside the threads
 
@@ -177,9 +184,9 @@ class Pipeline:
             return load(), None
         except ModelProblem as exc:
             return None, str(exc)
-        except Exception as exc:  # noqa: BLE001 - reported to the user
+        except Exception:  # noqa: BLE001 - reported to the user
             log.exception("could not load a model")
-            return None, f"The model could not be loaded ({exc})."
+            return None, "The model could not be loaded. Its files may be damaged, or memory may be full."
 
     def _speech_work(self) -> None:
         speech, problem = self._load(self._load_speech)
@@ -191,6 +198,9 @@ class Pipeline:
                 if item is _QUIT:
                     return
                 continue
+            if self._skip.is_set():
+                self._change_waiting(-1)
+                continue
             line = Line(next(self._ids), item.label, item.spoken_at, item.seconds)
             if speech is None:
                 line = replace(line, problem="There is no speech model, so this was not written down.")
@@ -198,9 +208,9 @@ class Pipeline:
                 try:
                     language, text = self._write_down(speech, item)
                     line = replace(line, language=language, text=text)
-                except Exception as exc:  # noqa: BLE001 - one bad piece must not stop the rest
+                except Exception:  # noqa: BLE001 - one bad piece must not stop the rest
                     log.exception("could not transcribe")
-                    line = replace(line, problem=f"This could not be written down ({exc}).")
+                    line = replace(line, problem="This could not be written down, because the speech model failed.")
             self._send(line)
             if line.text:
                 self._text_queue.put(line)  # still waiting, now for its translation
@@ -242,6 +252,9 @@ class Pipeline:
                 self._stopping = None
                 self._idle.set()
                 self._send(Finished())
+            elif self._skip.is_set():
+                if item is not _RETRY:
+                    self._change_waiting(-1)
             elif item is _RETRY:
                 translator = self._load_translator()
                 if translator:
@@ -260,11 +273,13 @@ class Pipeline:
     def _translate(self, translator, line: Line) -> None:
         try:
             if translator is None:
-                raise ModelProblem("There is no translation model.")
+                raise ModelProblem("there is no translation model.")
             line = replace(line, translation=translator.translate(line.text, line.language), problem=None)
         except Exception as exc:  # noqa: BLE001 - the original text is still useful
+            reason = str(exc)
             if not isinstance(exc, ModelProblem):
                 log.exception("could not translate")
-            line = replace(line, problem=f"Not translated: {exc}")
+                reason = "the translation model failed."
+            line = replace(line, problem=f"Not translated: {reason}")
             self._untranslated.append(line)
         self._send(line)

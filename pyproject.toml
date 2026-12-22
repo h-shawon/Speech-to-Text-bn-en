@@ -13,6 +13,7 @@ dependencies = [
     # Text cleaner the BanglaT5 translation models expect (CC BY-NC-SA 4.0).
     "normalizer @ git+https://github.com/csebuetnlp/normalizer@d405944dde5ceeacb7c2fd3245ae2a9dea5f35c9",
     "nvidia-cublas-cu12>=12.9,<13 ; platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "pyside6-essentials>=6.8",
 ]
 
 [dependency-groups]
