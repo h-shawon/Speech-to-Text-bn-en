@@ -175,5 +175,4 @@ The Bengali speech model is Apache 2.0.
 
 ## For developers
 
-`uv run pytest` runs the tests. `docs/` has the test steps and results
-of each phase.
+`uv run pytest` runs the tests. `docs/` has the test steps and results of each phase.

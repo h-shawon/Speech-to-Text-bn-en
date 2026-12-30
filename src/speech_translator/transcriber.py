@@ -194,7 +194,7 @@ class Transcriber:
         """When each word was said, or None if that cannot be worked out.
 
         This only times words that are already written. Asking for word times while transcribing made the
-        Bengali model invent text.
+        Bengali model add invented, repeated words.
         """
         try:
             return self._time_words(audio, transcript)
