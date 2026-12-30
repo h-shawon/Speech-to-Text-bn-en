@@ -4,7 +4,15 @@ Tested on 30 December 2026, after restarting the computer. Steps for the hand te
 
 ## Hand tests
 
-**Not done yet:** a real 30-minute online meeting, and a face-to-face conversation.
+Both were done by the user after the fix below was committed, and reported as OK. No details were given, such as the
+largest "Catching up" number or single wrong words.
+
+| Test | Result |
+| --- | --- |
+| Online meeting, 30 minutes | OK |
+| Face to face | OK |
+
+**Decision:** Phase 5 is complete, and with it the app.
 
 ## 30-minute test with recordings
 
