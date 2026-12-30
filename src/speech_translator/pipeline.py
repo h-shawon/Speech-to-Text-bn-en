@@ -26,6 +26,7 @@ from .translator import Translator
 log = logging.getLogger(__name__)
 
 SHORT = 4.0  # seconds: the detector is unreliable below this, so both models write the piece down
+UNSURE = -0.6  # an English text less sure than this may be Bengali. Real English was above -0.53, Bengali below -0.83
 
 
 @dataclass(frozen=True)
@@ -241,6 +242,11 @@ class Pipeline:
             else:
                 language = choose_language(*scores, previous)
                 result = speech.transcribe(segment.audio, language)
+                if language == "en" and result.confidence < UNSURE:
+                    # Bengali full of foreign names can be taken for English, and the text is then invented.
+                    bengali = speech.transcribe(segment.audio, "bn")
+                    language = choose_short_language(*scores, bengali, result, previous)
+                    result = bengali if language == "bn" else result
         else:
             result = speech.transcribe(segment.audio, language)
         if not result.text:

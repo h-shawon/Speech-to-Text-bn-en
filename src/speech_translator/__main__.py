@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 import sys
+from pathlib import Path
 
 
 def main() -> int:
@@ -16,6 +17,7 @@ def main() -> int:
     # Qt prints a message when the desktop's font has no Bengali, though Noto Sans Bengali is then used.
     os.environ.setdefault("QT_LOGGING_RULES", "qt.text.font.db.info=false")
 
+    from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
     from .window import MainWindow
@@ -23,6 +25,8 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("speech-translator")
     app.setApplicationDisplayName("Speech translator")
+    app.setDesktopFileName("speech-translator")  # links the window to its menu shortcut
+    app.setWindowIcon(QIcon(str(Path(__file__).with_name("icon.svg"))))
     app.setQuitOnLastWindowClosed(False)  # the window hides first, while its threads end
     window = MainWindow()
     window.closed.connect(lambda all_ended: app.exit(0 if all_ended else 2))

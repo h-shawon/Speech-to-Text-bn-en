@@ -252,6 +252,18 @@ def test_a_short_bengali_piece_is_not_written_by_the_english_model(make):
     assert [e.translation for e in lines(events) if e.translation] == ["bn:ধন্যবাদ।", "en:thank you"]
 
 
+def test_a_long_bengali_piece_taken_for_english_gets_a_second_opinion(make):
+    speech = FakeSpeech()
+    speech.scores = {"ক্রেজেল এবং গাইড": (0.05, 0.33), "Hohen Jeff": (0.0, 0.9)}  # scores seen with real speech
+    speech.unsure = {("ক্রেজেল এবং গাইড", "en")}
+    p, events, _ = make(speech, language="detect")
+    p.submit(segment("ক্রেজেল এবং গাইড", seconds=9.4))
+    p.submit(segment("Hohen Jeff", seconds=9.4))
+    finish(p)
+    assert [e.translation for e in lines(events) if e.translation] == ["bn:ক্রেজেল এবং গাইড।", "en:Hohen Jeff"]
+    assert speech.used[-1] == ("Hohen Jeff", "en")  # sure enough, so the second model is not used
+
+
 def test_bengali_gets_breaks_from_pauses_before_translation(make):
     p, events, speech = make(language="bn")
     text = "কাজটা ভালোভাবে চলছে রহিম সাহেব অফিসে"
