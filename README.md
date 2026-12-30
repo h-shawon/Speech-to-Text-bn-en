@@ -57,16 +57,17 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 Close the terminal and open a new one. `uv --version` should now show a version.
 
-### 4. Open the project folder
-
-Copy the project folder to the computer, without its `.venv` folder, then go into it. The quotes are needed because
-of the spaces:
+### 4. Download the project
 
 ```bash
-cd "$HOME/Documents/Speech to text"
+cd ~/Documents
+git clone https://github.com/h-shawon/Text-to-Speech.git speech-translator
+cd speech-translator
 ```
 
-Run all the commands below from this folder. If you copied the `models` folder too, skip steps 6 and 7.
+This puts the project in a new folder, `Documents/speech-translator`. Run all the commands below from this folder.
+
+If you already have the models on another computer, copy its `models` folder into this one and skip steps 6 and 7.
 
 ### 5. Install the app's packages
 
