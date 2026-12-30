@@ -61,7 +61,7 @@ Close the terminal and open a new one. `uv --version` should now show a version.
 
 ```bash
 cd ~/Documents
-git clone https://github.com/h-shawon/Text-to-Speech.git speech-translator
+git clone https://github.com/h-shawon/Speech-to-Text-bn-en.git speech-translator
 cd speech-translator
 ```
 
